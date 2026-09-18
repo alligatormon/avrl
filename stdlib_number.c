@@ -10,8 +10,10 @@
 #include <stdint.h>
 #include <limits.h>
 #include <errno.h>
-#include <arpa/inet.h>
+#include <sys/types.h>
+#include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 
 /* ================================================================== */
 /* format_int / format_number                                         */
