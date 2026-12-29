@@ -24,7 +24,7 @@ metrics. It is designed to be embedded/linked into alligator the same way `amtai
 | Language | Full VRL reimplementation in C | User requirement; link like mtail, no Rust/FFI |
 | Packaging | New standalone lib `libavrl.a` (mirrors amtail layout) | Clean separation; can be a submodule |
 | Output | Both transformed **event** and **metrics** | User requirement |
-| Dependencies | **Core = libc + PCRE + jansson**; OpenSSL opt-in via Conan | alligator already vendors OpenSSL via Conan; gated by `AVRL_WITH_OPENSSL` |
+| Dependencies | **Core = libc + PCRE2 + jansson**; OpenSSL opt-in via Conan | alligator already vendors OpenSSL via Conan; gated by `AVRL_WITH_OPENSSL` |
 | Execution model | **Tree-walking interpreter** (not bytecode VM) | Correctness-first; matches VRL semantics closely; easy to extend |
 | Value model | Refcounted tagged union, **move-on-insert** | Simple, predictable ownership |
 | Errors | Runtime fallibility (`VRL_OK/ERR/ABORT`) | No static type/fallibility checker (yet) |
@@ -57,7 +57,7 @@ vrl_exec()             interp.c   tree-walking evaluation against the `.` event
      │   └─ stdlib_util.c        shared arg/buffer helpers
      ├─ value.c        refcounted value model
      ├─ json.c         jansson ⇄ value bridge
-     └─ pcre_wrap.c    PCRE compile/exec wrapper (uses alligator regex_match struct)
+    └─ pcre_wrap.c    PCRE2 compile/exec wrapper (uses alligator regex_match struct + pcre2_local helpers)
 multiline.c            physical lines → assembled logical records (fed to interp)
 ```
 
@@ -67,7 +67,7 @@ multiline.c            physical lines → assembled logical records (fed to inte
 |---|---|---|
 | `log.h` | per-subsystem debug levels (`avrl_log_level`) | done |
 | `value.{h,c}` | value model: null/bool/int/float/bytes/timestamp/regex/array/object | done |
-| `pcre_wrap.{h,c}` | PCRE wrapper (`avrl_regex_compile/free/exec`) | done |
+| `pcre_wrap.{h,c}` | PCRE2 wrapper (`avrl_regex_compile/free/exec/exec_at`) | done |
 | `lexer.{h,c}` | tokenizer; `r''`/`s''`/`t''` literals, `\u{}`, newline separators | done |
 | `ast.h` | AST node definitions | done |
 | `parser.{h,c}` | parser + RFC3339 timestamp parsing | done |
@@ -261,13 +261,13 @@ cmake --build --preset conan-release
 Manual build (macOS/homebrew paths) — note the split stdlib modules:
 ```sh
 gcc -std=gnu11 -I. -I../alligator/src \
-  -I/opt/homebrew/Cellar/pcre/8.45/include -I/opt/homebrew/Cellar/jansson/2.14.1/include \
-  value.c pcre_wrap.c lexer.c parser.c interp.c \
+  -I/opt/homebrew/opt/pcre2/include -I/opt/homebrew/Cellar/jansson/2.14.1/include \
+  value.c pcre_wrap.c ../alligator/src/common/pcre2_local.c lexer.c parser.c interp.c \
   stdlib.c stdlib_util.c stdlib_type.c stdlib_string.c stdlib_collection.c \
   stdlib_codec.c stdlib_number.c stdlib_random.c stdlib_path.c stdlib_parse.c \
   json.c multiline.c vrl.c test.c \
-  -L/opt/homebrew/Cellar/pcre/8.45/lib -L/opt/homebrew/Cellar/jansson/2.14.1/lib \
-  -lpcre -ljansson -lm -o avrl
+  -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/Cellar/jansson/2.14.1/lib \
+  -lpcre2-8 -ljansson -lm -o avrl
 ```
 
 ### Verification done

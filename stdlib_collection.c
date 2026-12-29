@@ -349,8 +349,9 @@ static vrl_status fn_match_array(vrl_call_args *a, vrl_value **out, char **err)
 		vrl_value *e = v->u.array.items[i];
 		int m = 0;
 		if (e->type == VRL_BYTES) {
-			int ov[AVRL_OVECCOUNT];
-			m = avrl_regex_exec(re, e->u.bytes.data, e->u.bytes.len, ov, AVRL_OVECCOUNT, a->ctx->ll) > 0;
+			pcre2_match_data *md = NULL;
+			m = avrl_regex_exec(re, e->u.bytes.data, e->u.bytes.len, &md, a->ctx->ll) > 0;
+			if (md) pcre2_local_match_data_free(md);
 		}
 		if (all && !m) { result = 0; break; }
 		if (!all && m) { result = 1; break; }

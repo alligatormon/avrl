@@ -35,8 +35,10 @@ set(HEAD ${PROJECT_NAME})
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wno-unused-parameter -O2 -std=gnu11 -pthread")
 
-# alligator/src provides common/pcre_parser.h (regex_match struct). avrl core
-# otherwise depends only on libc + libpcre + libjansson -- OpenSSL is opt-in.
+# alligator/src provides common/pcre_parser.h (regex_match struct) and
+# common/pcre2_local.c (the shared PCRE2 8-bit helper implementation). avrl
+# core otherwise depends only on libc + libpcre2-8 + libjansson -- OpenSSL is
+# opt-in.
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 include_directories(../alligator/src)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
@@ -45,12 +47,14 @@ option(AVRL_WITH_OPENSSL "Build OpenSSL-backed crypto VRL functions (md5/sha*/hm
 
 if(APPLE)
     # homebrew include locations (best effort)
-    file(GLOB PCRE_INC_DIRS /opt/homebrew/Cellar/pcre/*/include /usr/local/Cellar/pcre/*/include)
+    file(GLOB PCRE2_INC_DIRS /opt/homebrew/opt/pcre2/include /usr/local/opt/pcre2/include
+         /opt/homebrew/Cellar/pcre2/*/include /usr/local/Cellar/pcre2/*/include)
     file(GLOB JANSSON_INC_DIRS /opt/homebrew/Cellar/jansson/*/include /usr/local/Cellar/jansson/*/include)
-    include_directories(${PCRE_INC_DIRS} ${JANSSON_INC_DIRS})
-    file(GLOB PCRE_LIB_DIRS /opt/homebrew/Cellar/pcre/*/lib /usr/local/Cellar/pcre/*/lib)
+    include_directories(${PCRE2_INC_DIRS} ${JANSSON_INC_DIRS})
+    file(GLOB PCRE2_LIB_DIRS /opt/homebrew/opt/pcre2/lib /usr/local/opt/pcre2/lib
+         /opt/homebrew/Cellar/pcre2/*/lib /usr/local/Cellar/pcre2/*/lib)
     file(GLOB JANSSON_LIB_DIRS /opt/homebrew/Cellar/jansson/*/lib /usr/local/Cellar/jansson/*/lib)
-    link_directories(${PCRE_LIB_DIRS} ${JANSSON_LIB_DIRS})
+    link_directories(${PCRE2_LIB_DIRS} ${JANSSON_LIB_DIRS})
 endif()
 include_directories(/usr/local/include)
 link_directories(/usr/local/lib)
@@ -58,6 +62,7 @@ link_directories(/usr/local/lib)
 set(AVRL_CORE_SOURCES
     value.c
     pcre_wrap.c
+    ../alligator/src/common/pcre2_local.c
     lexer.c
     parser.c
     interp.c
@@ -90,16 +95,16 @@ target_include_directories(${HEAD}_static PUBLIC
 add_executable(${HEAD} test.c)
 set_target_properties(${HEAD} PROPERTIES C_STANDARD 11)
 
-find_library(PCRE_LIB NAMES pcre HINTS /usr/lib64 /usr/lib /usr/local/lib ${PCRE_LIB_DIRS})
-if(NOT PCRE_LIB)
-    message(FATAL_ERROR "PCRE library not found. Install pcre-devel (or equivalent).")
+find_library(PCRE2_LIB NAMES pcre2-8 HINTS /usr/lib64 /usr/lib /usr/local/lib ${PCRE2_LIB_DIRS})
+if(NOT PCRE2_LIB)
+    message(FATAL_ERROR "PCRE2 8-bit library not found. Install pcre2-devel (or equivalent).")
 endif()
 find_library(JANSSON_LIB NAMES jansson HINTS /usr/lib64 /usr/lib /usr/local/lib ${JANSSON_LIB_DIRS})
 if(NOT JANSSON_LIB)
     message(FATAL_ERROR "jansson library not found. Install jansson-devel (or equivalent).")
 endif()
 
-set(AVRL_LINK_LIBS ${HEAD}_static ${PCRE_LIB} ${JANSSON_LIB} pthread m)
+set(AVRL_LINK_LIBS ${HEAD}_static ${PCRE2_LIB} ${JANSSON_LIB} pthread m)
 
 if(AVRL_WITH_OPENSSL)
     find_package(OpenSSL REQUIRED)

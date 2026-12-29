@@ -237,8 +237,9 @@ static vrl_status fn_match(vrl_call_args *a, vrl_value **out, char **err)
 	regex_match *re = arg_regex(a, "pattern", 1, &owned, err);
 	if (!re)
 		return VRL_ERR;
-	int ov[AVRL_OVECCOUNT];
-	int cnt = avrl_regex_exec(re, s, len, ov, AVRL_OVECCOUNT, a->ctx->ll);
+	pcre2_match_data *md = NULL;
+	int cnt = avrl_regex_exec(re, s, len, &md, a->ctx->ll);
+	if (md) pcre2_local_match_data_free(md);
 	if (owned) avrl_regex_free(re);
 	*out = vrl_boolean(cnt > 0);
 	return VRL_OK;
@@ -253,20 +254,21 @@ static vrl_status fn_parse_regex(vrl_call_args *a, vrl_value **out, char **err)
 	regex_match *re = arg_regex(a, "pattern", 1, &owned, err);
 	if (!re)
 		return VRL_ERR;
-	int ov[AVRL_OVECCOUNT];
-	int cnt = avrl_regex_exec(re, s, len, ov, AVRL_OVECCOUNT, a->ctx->ll);
+	pcre2_match_data *md = NULL;
+	int cnt = avrl_regex_exec(re, s, len, &md, a->ctx->ll);
 	if (cnt <= 0) {
 		if (owned) avrl_regex_free(re);
 		*err = vrl_errf("parse_regex: no match");
 		return VRL_ERR;
 	}
+	const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
 	vrl_value *obj = vrl_object_new();
 	/* numbered groups */
 	for (int i = 0; i < cnt; i++) {
-		int start = ov[2 * i], end = ov[2 * i + 1];
+		PCRE2_SIZE start = ov[2 * i], end = ov[2 * i + 1];
 		char key[16];
 		snprintf(key, sizeof(key), "%d", i);
-		if (start < 0)
+		if (start == PCRE2_UNSET)
 			vrl_object_set_cstr(obj, key, vrl_null());
 		else
 			vrl_object_set_cstr(obj, key, vrl_bytes(s + start, end - start));
@@ -278,12 +280,13 @@ static vrl_status fn_parse_regex(vrl_call_args *a, vrl_value **out, char **err)
 			const unsigned char *entry = tab + i * re->pcre_name_entry_size;
 			int gidx = (entry[0] << 8) | entry[1];
 			const char *gname = (const char *)(entry + 2);
-			if (gidx < cnt && ov[2 * gidx] >= 0)
+			if (gidx < cnt && ov[2 * gidx] != PCRE2_UNSET)
 				vrl_object_set_cstr(obj, gname, vrl_bytes(s + ov[2 * gidx], ov[2 * gidx + 1] - ov[2 * gidx]));
 			else
 				vrl_object_set_cstr(obj, gname, vrl_null());
 		}
 	}
+	pcre2_local_match_data_free(md);
 	if (owned) avrl_regex_free(re);
 	*out = obj;
 	return VRL_OK;
@@ -433,21 +436,40 @@ static vrl_status fn_split(vrl_call_args *a, vrl_value **out, char **err)
 	vrl_value *arr = vrl_array_new();
 
 	if (pat && pat->type == VRL_REGEX) {
-		int ov[AVRL_OVECCOUNT];
+		size_t cursor = 0;
 		size_t pos = 0;
 		while (pos <= len) {
 			if (limit > 0 && (int64_t)vrl_array_len(arr) == limit - 1)
 				break;
-			int cnt = pcre_exec(pat->u.regex->regex_compiled, pat->u.regex->pcreExtra,
-					    s, (int)len, (int)pos, 0, ov, AVRL_OVECCOUNT);
+			pcre2_match_data *md = NULL;
+			int cnt = avrl_regex_exec_at(pat->u.regex, s, len, pos, 0, &md,
+						     a->ctx->ll);
 			if (cnt <= 0)
 				break;
-			vrl_array_push(arr, vrl_bytes(s + pos, ov[0] - pos));
-			size_t np = ov[1];
-			if (np == pos) np++; /* avoid infinite loop on empty match */
-			pos = np;
+			const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
+			size_t mstart = ov[0];
+			size_t mend = ov[1];
+			int empty = (mstart == mend);
+			if (empty && mstart >= len) {
+				if (cursor < mstart)
+					vrl_array_push(arr, vrl_bytes(s + cursor, mstart - cursor));
+				cursor = mstart;
+				pcre2_local_match_data_free(md);
+				break;
+			}
+			vrl_array_push(arr, vrl_bytes(s + cursor, mstart - cursor));
+			pcre2_local_match_data_free(md);
+			if (empty) {
+				if (mstart > cursor)
+					cursor = mstart;
+				pos = mstart + 1;
+			} else {
+				pos = mend;
+				cursor = mend;
+			}
 		}
-		vrl_array_push(arr, vrl_bytes(s + pos, len - pos));
+		if (cursor <= len)
+			vrl_array_push(arr, vrl_bytes(s + cursor, len - cursor));
 		*out = arr;
 		return VRL_OK;
 	}
@@ -518,17 +540,30 @@ static vrl_status fn_replace(vrl_call_args *a, vrl_value **out, char **err)
 	#define PUSH(p, n) do { size_t _n = (n); if (off + _n + 1 > cap) { cap = cap ? cap * 2 : 64; while (cap < off + _n + 1) cap *= 2; buf = realloc(buf, cap); } if (_n) memcpy(buf + off, (p), _n); off += _n; } while (0)
 
 	if (pat && pat->type == VRL_REGEX) {
-		int ov[AVRL_OVECCOUNT];
 		size_t pos = 0;
 		while (pos <= len) {
-			int cnt = pcre_exec(pat->u.regex->regex_compiled, pat->u.regex->pcreExtra,
-					    s, (int)len, (int)pos, 0, ov, AVRL_OVECCOUNT);
-			if (cnt <= 0) break;
-			PUSH(s + pos, (size_t)ov[0] - pos);
+			pcre2_match_data *md = NULL;
+			int cnt = avrl_regex_exec_at(pat->u.regex, s, len, pos, 0, &md,
+						     a->ctx->ll);
+			if (cnt <= 0)
+				break;
+			const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
+			size_t mstart = ov[0];
+			size_t mend = ov[1];
+			int empty = (mstart == mend);
+			PUSH(s + pos, mstart - pos);
 			PUSH(with, withlen);
-			size_t np = ov[1];
-			if (np == pos) { if (pos < len) PUSH(s + pos, 1); np = pos + 1; }
-			pos = np;
+			pcre2_local_match_data_free(md);
+			if (empty) {
+				if (mstart >= len) {
+					pos = len;
+					break;
+				}
+				PUSH(s + mstart, 1);
+				pos = mstart + 1;
+			} else {
+				pos = mend;
+			}
 		}
 		if (pos < len) PUSH(s + pos, len - pos);
 	} else {

@@ -88,8 +88,9 @@ static void ml_emit(vrl_multiline *ml, vrl_line_cb cb, void *ud)
 void vrl_multiline_feed(vrl_multiline *ml, const char *line, size_t len,
 			vrl_line_cb cb, void *ud)
 {
-	int ov[AVRL_OVECCOUNT];
-	int matched = avrl_regex_exec(ml->re, line, len, ov, AVRL_OVECCOUNT, ml->ll) > 0;
+	pcre2_match_data *md = NULL;
+	int matched = avrl_regex_exec(ml->re, line, len, &md, ml->ll) > 0;
+	if (md) pcre2_local_match_data_free(md);
 
 	switch (ml->mode) {
 	case VRL_ML_HALT_BEFORE:

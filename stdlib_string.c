@@ -214,10 +214,11 @@ static vrl_status fn_find(vrl_call_args *a, vrl_value **out, char **err)
 		      ? (size_t)fromv->u.integer : 0;
 	if (from > n) from = n;
 	if (pat && pat->type == VRL_REGEX) {
-		int ov[AVRL_OVECCOUNT];
-		int cnt = pcre_exec(pat->u.regex->regex_compiled, pat->u.regex->pcreExtra,
-				    s, (int)n, (int)from, 0, ov, AVRL_OVECCOUNT);
-		*out = vrl_integer(cnt > 0 ? ov[0] : -1);
+		pcre2_match_data *md = NULL;
+		int cnt = avrl_regex_exec_at(pat->u.regex, s, n, from, 0, &md, a->ctx->ll);
+		int64_t pos = (cnt > 0) ? (int64_t)pcre2_get_ovector_pointer(md)[0] : -1;
+		if (md) pcre2_local_match_data_free(md);
+		*out = vrl_integer(pos);
 		return VRL_OK;
 	}
 	if (!pat || pat->type != VRL_BYTES) { *err = vrl_errf("find: pattern must be string or regex"); return VRL_ERR; }
@@ -278,8 +279,9 @@ static vrl_status fn_match_any(vrl_call_args *a, vrl_value **out, char **err)
 		else if (p->type == VRL_BYTES) { re = avrl_regex_compile(p->u.bytes.data); owned = 1; }
 		else continue;
 		if (!re) continue;
-		int ov[AVRL_OVECCOUNT];
-		int cnt = avrl_regex_exec(re, s, n, ov, AVRL_OVECCOUNT, a->ctx->ll);
+		pcre2_match_data *md = NULL;
+		int cnt = avrl_regex_exec(re, s, n, &md, a->ctx->ll);
+		if (md) pcre2_local_match_data_free(md);
 		if (cnt > 0) matched = 1;
 		if (owned) avrl_regex_free(re);
 	}
@@ -367,20 +369,32 @@ static vrl_status fn_parse_float(vrl_call_args *a, vrl_value **out, char **err)
 
 /* Apply one regex to a string, replacing every match with `repl`. */
 static char *redact_regex(const char *s, size_t n, regex_match *re,
-			  const char *repl, size_t *outlen)
+			  const char *repl, size_t *outlen, avrl_log_level ll)
 {
 	avrl_buf b; avrl_buf_init(&b);
-	int ov[AVRL_OVECCOUNT];
 	size_t pos = 0;
 	while (pos <= n) {
-		int cnt = pcre_exec(re->regex_compiled, re->pcreExtra, s, (int)n,
-				    (int)pos, 0, ov, AVRL_OVECCOUNT);
-		if (cnt <= 0) break;
-		avrl_buf_add(&b, s + pos, (size_t)ov[0] - pos);
+		pcre2_match_data *md = NULL;
+		int cnt = avrl_regex_exec_at(re, s, n, pos, 0, &md, ll);
+		if (cnt <= 0)
+			break;
+		const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
+		size_t mstart = ov[0];
+		size_t mend = ov[1];
+		int empty = (mstart == mend);
+		avrl_buf_add(&b, s + pos, mstart - pos);
 		avrl_buf_puts(&b, repl);
-		size_t np = ov[1];
-		if (np == pos) { if (pos < n) avrl_buf_addc(&b, s[pos]); np = pos + 1; }
-		pos = np;
+		pcre2_local_match_data_free(md);
+		if (empty) {
+			if (mstart >= n) {
+				pos = n;
+				break;
+			}
+			avrl_buf_addc(&b, s[mstart]);
+			pos = mstart + 1;
+		} else {
+			pos = mend;
+		}
 	}
 	if (pos < n) avrl_buf_add(&b, s + pos, n - pos);
 	b.s = realloc(b.s, b.len + 1);
@@ -389,9 +403,9 @@ static char *redact_regex(const char *s, size_t n, regex_match *re,
 	return b.s;
 }
 
-static vrl_value *redact_value(const vrl_value *v, vrl_value *filters, const char *repl);
+static vrl_value *redact_value(const vrl_value *v, vrl_value *filters, const char *repl, avrl_log_level ll);
 
-static vrl_value *redact_string(const char *s, size_t n, vrl_value *filters, const char *repl)
+static vrl_value *redact_string(const char *s, size_t n, vrl_value *filters, const char *repl, avrl_log_level ll)
 {
 	char *cur = malloc(n + 1);
 	memcpy(cur, s, n); cur[n] = '\0';
@@ -404,30 +418,30 @@ static vrl_value *redact_string(const char *s, size_t n, vrl_value *filters, con
 		else continue;
 		if (!re) continue;
 		size_t nl;
-		char *nn = redact_regex(cur, curlen, re, repl, &nl);
+		char *nn = redact_regex(cur, curlen, re, repl, &nl, ll);
 		free(cur); cur = nn; curlen = nl;
 		if (owned) avrl_regex_free(re);
 	}
 	return vrl_bytes_take(cur, curlen);
 }
 
-static vrl_value *redact_value(const vrl_value *v, vrl_value *filters, const char *repl)
+static vrl_value *redact_value(const vrl_value *v, vrl_value *filters, const char *repl, avrl_log_level ll)
 {
 	if (!v) return vrl_null();
 	switch (v->type) {
 	case VRL_BYTES:
-		return redact_string(v->u.bytes.data, v->u.bytes.len, filters, repl);
+		return redact_string(v->u.bytes.data, v->u.bytes.len, filters, repl, ll);
 	case VRL_ARRAY: {
 		vrl_value *arr = vrl_array_new();
 		for (size_t i = 0; i < v->u.array.len; i++)
-			vrl_array_push(arr, redact_value(v->u.array.items[i], filters, repl));
+			vrl_array_push(arr, redact_value(v->u.array.items[i], filters, repl, ll));
 		return arr;
 	}
 	case VRL_OBJECT: {
 		vrl_value *obj = vrl_object_new();
 		for (size_t i = 0; i < v->u.object.len; i++) {
 			vrl_object_entry *e = &v->u.object.entries[i];
-			vrl_object_set(obj, e->key, e->key_len, redact_value(e->val, filters, repl));
+			vrl_object_set(obj, e->key, e->key_len, redact_value(e->val, filters, repl, ll));
 		}
 		return obj;
 	}
@@ -447,7 +461,7 @@ static vrl_status fn_redact(vrl_call_args *a, vrl_value **out, char **err)
 	}
 	vrl_value *rv = vrl_arg(a, "redactor", 2);
 	const char *repl = (rv && rv->type == VRL_BYTES) ? rv->u.bytes.data : "[REDACTED]";
-	*out = redact_value(v, filters, repl);
+	*out = redact_value(v, filters, repl, a->ctx->ll);
 	return VRL_OK;
 }
 
@@ -471,19 +485,20 @@ static vrl_status fn_sieve(vrl_call_args *a, vrl_value **out, char **err)
 	const char *single = (rs && rs->type == VRL_BYTES) ? rs->u.bytes.data : "";
 	const char *repeated = (rr && rr->type == VRL_BYTES) ? rr->u.bytes.data : single;
 	avrl_buf b; avrl_buf_init(&b);
-	int ov[AVRL_OVECCOUNT];
 	size_t run = 0;
 	for (size_t i = 0; i < n; i++) {
-		int cnt = pcre_exec(re->regex_compiled, re->pcreExtra, s, (int)n,
-				    (int)i, PCRE_ANCHORED, ov, AVRL_OVECCOUNT);
-		if (cnt > 0 && ov[0] == (int)i && ov[1] > (int)i) {
+		pcre2_match_data *md = NULL;
+		int cnt = avrl_regex_exec_at(re, s, n, i, PCRE2_ANCHORED, &md, a->ctx->ll);
+		const PCRE2_SIZE *ov = md ? pcre2_get_ovector_pointer(md) : NULL;
+		if (cnt > 0 && ov[0] == i && ov[1] > i) {
 			run = 0;
-			avrl_buf_add(&b, s + i, (size_t)(ov[1] - ov[0]));
-			i = (size_t)ov[1] - 1;
+			avrl_buf_add(&b, s + i, ov[1] - ov[0]);
+			i = ov[1] - 1;
 		} else {
 			run++;
 			avrl_buf_puts(&b, run > 1 ? repeated : single);
 		}
+		if (md) pcre2_local_match_data_free(md);
 	}
 	if (owned) avrl_regex_free(re);
 	*out = avrl_buf_to_bytes(&b);
@@ -495,14 +510,15 @@ static vrl_status fn_sieve(vrl_call_args *a, vrl_value **out, char **err)
 /* replace_with (closure-based)                                       */
 /* ================================================================== */
 
-static vrl_value *match_object(const char *s, regex_match *re, int *ov, int cnt)
+static vrl_value *match_object(const char *s, regex_match *re,
+			       const PCRE2_SIZE *ov, int cnt)
 {
 	vrl_value *m = vrl_object_new();
-	vrl_object_set_cstr(m, "string", vrl_bytes(s + ov[0], (size_t)(ov[1] - ov[0])));
+	vrl_object_set_cstr(m, "string", vrl_bytes(s + ov[0], ov[1] - ov[0]));
 	vrl_value *caps = vrl_array_new();
 	for (int i = 0; i < cnt; i++) {
-		if (ov[2 * i] < 0) vrl_array_push(caps, vrl_null());
-		else vrl_array_push(caps, vrl_bytes(s + ov[2 * i], (size_t)(ov[2 * i + 1] - ov[2 * i])));
+		if (ov[2 * i] == PCRE2_UNSET) vrl_array_push(caps, vrl_null());
+		else vrl_array_push(caps, vrl_bytes(s + ov[2 * i], ov[2 * i + 1] - ov[2 * i]));
 	}
 	vrl_object_set_cstr(m, "captures", caps);
 	if (re->pcre_name_count > 0 && re->pcre_name_table) {
@@ -511,8 +527,8 @@ static vrl_value *match_object(const char *s, regex_match *re, int *ov, int cnt)
 			const unsigned char *entry = tab + i * re->pcre_name_entry_size;
 			int gidx = (entry[0] << 8) | entry[1];
 			const char *gname = (const char *)(entry + 2);
-			if (gidx < cnt && ov[2 * gidx] >= 0)
-				vrl_object_set_cstr(m, gname, vrl_bytes(s + ov[2 * gidx], (size_t)(ov[2 * gidx + 1] - ov[2 * gidx])));
+			if (gidx < cnt && ov[2 * gidx] != PCRE2_UNSET)
+				vrl_object_set_cstr(m, gname, vrl_bytes(s + ov[2 * gidx], ov[2 * gidx + 1] - ov[2 * gidx]));
 			else
 				vrl_object_set_cstr(m, gname, vrl_null());
 		}
@@ -534,28 +550,41 @@ static vrl_status fn_replace_with(vrl_call_args *a, vrl_value **out, char **err)
 	int64_t max = (countv && countv->type == VRL_INTEGER) ? countv->u.integer : -1;
 
 	avrl_buf b; avrl_buf_init(&b);
-	int ov[AVRL_OVECCOUNT];
 	size_t pos = 0; int64_t done = 0;
 	vrl_status st = VRL_OK;
 	while (pos <= n) {
 		if (max >= 0 && done >= max) break;
-		int cnt = pcre_exec(re->regex_compiled, re->pcreExtra, s, (int)n, (int)pos, 0, ov, AVRL_OVECCOUNT);
-		if (cnt <= 0) break;
-		avrl_buf_add(&b, s + pos, (size_t)ov[0] - pos);
+		pcre2_match_data *md = NULL;
+		int cnt = avrl_regex_exec_at(re, s, n, pos, 0, &md, a->ctx->ll);
+		if (cnt <= 0)
+			break;
+		const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
+		size_t mstart = ov[0];
+		size_t mend = ov[1];
+		int empty = (mstart == mend);
+		avrl_buf_add(&b, s + pos, mstart - pos);
 		vrl_value *m = match_object(s, re, ov, cnt);
 		vrl_value *params[1] = { m };
 		vrl_value *repl = NULL;
 		st = vrl_invoke_closure(a->ctx, a->closure, params, 1, &repl, err);
 		vrl_value_unref(m);
-		if (st != VRL_OK) { avrl_buf_free(&b); if (owned) avrl_regex_free(re); return st; }
+		if (st != VRL_OK) { pcre2_local_match_data_free(md); avrl_buf_free(&b); if (owned) avrl_regex_free(re); return st; }
 		size_t rl; char *rs = vrl_value_to_string(repl, &rl);
 		avrl_buf_add(&b, rs, rl);
 		free(rs);
 		vrl_value_unref(repl);
 		done++;
-		size_t np = ov[1];
-		if (np == pos) { if (pos < n) avrl_buf_addc(&b, s[pos]); np = pos + 1; }
-		pos = np;
+		pcre2_local_match_data_free(md);
+		if (empty) {
+			if (mstart >= n) {
+				pos = n;
+				break;
+			}
+			avrl_buf_addc(&b, s[mstart]);
+			pos = mstart + 1;
+		} else {
+			pos = mend;
+		}
 	}
 	if (pos < n) avrl_buf_add(&b, s + pos, n - pos);
 	if (owned) avrl_regex_free(re);

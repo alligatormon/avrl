@@ -194,6 +194,51 @@ static int self_tests(void)
 	check_json("split",
 		   ".parts = split(.message, \",\")",
 		   "a,b,c", "{\"message\":\"a,b,c\",\"parts\":[\"a\",\"b\",\"c\"]}");
+	check_json("split_regex_empty_match",
+		   ".parts = split(.message, r'a*')",
+		   "ba", "{\"message\":\"ba\",\"parts\":[\"\",\"b\",\"\"]}");
+	check_json("split_regex_x_star",
+		   ".parts = split(.message, r'x*')",
+		   "ba", "{\"message\":\"ba\",\"parts\":[\"\",\"b\",\"a\",\"\"]}");
+	check_json("replace_regex_end",
+		   ".s = replace(.message, r'$', \"X\")",
+		   "ab", "{\"message\":\"ab\",\"s\":\"abX\"}");
+	check_json("replace_regex_word_boundary",
+		   ".s = replace(.message, to_regex!(\"\\\\b\"), \"-\")",
+		   "hi", "{\"message\":\"hi\",\"s\":\"-hi-\"}");
+	check_json("replace_regex_lookahead",
+		   ".s = replace(.message, r'(?=b)', \"X\")",
+		   "ab", "{\"message\":\"ab\",\"s\":\"aXb\"}");
+	check_json("replace_regex_never_match",
+		   ".s = replace(.message, r'zzz', \"X\")",
+		   "hello", "{\"message\":\"hello\",\"s\":\"hello\"}");
+	check_json("replace_regex_prefix_keeps_suffix",
+		   ".s = replace(.message, r'hello', \"X\")",
+		   "hello!", "{\"message\":\"hello!\",\"s\":\"X!\"}");
+	check_json("replace_regex_astar",
+		   ".s = replace(.message, r'a*', \"X\")",
+		   "ba", "{\"message\":\"ba\",\"s\":\"XbXX\"}");
+	check_json("redact_regex_never_match",
+		   ".s = redact(.message, [r'secret'])",
+		   "token", "{\"message\":\"token\",\"s\":\"token\"}");
+	check_json("redact_regex_keeps_suffix",
+		   ".s = redact(.message, [r'secret'])",
+		   "secret!", "{\"message\":\"secret!\",\"s\":\"[REDACTED]!\"}");
+	check_json("replace_with_prefix_keeps_suffix",
+		   ".s = replace_with(.message, r'hello') -> |m| { \"X\" }",
+		   "hello!", "{\"message\":\"hello!\",\"s\":\"X!\"}");
+	check_json("replace_with_never_match",
+		   ".s = replace_with(.message, r'zzz') -> |m| { \"X\" }",
+		   "hello", "{\"message\":\"hello\",\"s\":\"hello\"}");
+	check_json("split_regex_never_match",
+		   ".parts = split(.message, r'zzz')",
+		   "hello", "{\"message\":\"hello\",\"parts\":[\"hello\"]}");
+	check_json("parse_regex_all_lookahead",
+		   ".a = parse_regex_all(.message, r'(?=b)')",
+		   "ab", "{\"message\":\"ab\",\"a\":[{\"0\":\"\"}]}");
+	check_json("split_regex_lookahead",
+		   ".parts = split(.message, r'(?=b)')",
+		   "ab", "{\"message\":\"ab\",\"parts\":[\"a\",\"b\"]}");
 	check_json("parse_regex",
 		   ".m = parse_regex!(.message, r'(?P<num>\\d+)')",
 		   "id=123", "{\"message\":\"id=123\",\"m\":{\"0\":\"123\",\"1\":\"123\",\"num\":\"123\"}}");
